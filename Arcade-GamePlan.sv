@@ -47,6 +47,9 @@ wire [24:0] ioctl_addr = ioctl_addr27[24:0];
 wire  [7:0] ioctl_dout;
 wire [31:0] joystick_0, joystick_1;
 wire [15:0] joystick_2, joystick_3;
+wire [15:0] joystick_l_analog_0;
+wire [24:0] ps2_mouse;
+wire  [8:0] spinner_0;
 wire [15:0] joystick_r_analog_0, joystick_r_analog_1, joystick_r_analog_2, joystick_r_analog_3;
 wire [21:0] gamma_bus;
 wire        direct_video;
@@ -147,6 +150,8 @@ localparam CONF_STR = {
 	"H3P2O[58],Control Panel,On,Off;",
 	"H3P2O[56],Side Art,On,Off;",
 	"H3P2O[57],Zoom to Screen,Off,On;",
+	"H6P2O[59],Color Overlay,On,Off;",
+	"H7P2O[61:60],Trackball Speed,Normal,Fast,Slow;",
 	"H1-;",
 	"P3,Pause Options;",
 	"P3OJ,Pause when OSD is open,On,Off;",
@@ -176,7 +181,7 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 
 	.buttons(buttons),
 	.status(status),
-	.status_menumask({game_vert, ~game_vert, ~art_avail, 1'b1, ~art_avail, direct_video}),
+	.status_menumask({~is_beezer, ~is_toratora, game_vert, ~game_vert, ~art_avail, 1'b1, ~art_avail, direct_video}),
 
 	.ioctl_download(ioctl_download),
 	.ioctl_upload(ioctl_upload),
@@ -192,6 +197,9 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.joystick_1(joystick_1),
 	.joystick_2(joystick_2),
 	.joystick_3(joystick_3),
+	.joystick_l_analog_0(joystick_l_analog_0),
+	.ps2_mouse(ps2_mouse),
+	.spinner_0(spinner_0),
 	.joystick_r_analog_0(joystick_r_analog_0),
 	.joystick_r_analog_1(joystick_r_analog_1),
 	.joystick_r_analog_2(joystick_r_analog_2),
@@ -204,10 +212,54 @@ pll pll
 	.refclk(CLK_50M),
 	.rst(0),
 	.outclk_0(CLK_SYS),
-	.locked(locked)
+	.locked(locked),
+	.reconfig_to_pll(reconfig_to_pll),
+	.reconfig_from_pll(reconfig_from_pll)
 );
 
-wire reset = RESET | status[0] | buttons[1] | ioctl_download | ~locked;
+// clock sets (tools/pllcalc.py 35.0064 31.11 30.0): 0 = Killer Comet boards, Trivia Quest; 1 = Tora Tora;
+// 2 = Enigma II, Tugboat, Beezer
+wire is_trvquest = game_var == 8'd3;
+wire is_toratora = game_var == 8'd7;
+wire is_beezer   = game_var == 8'd8;
+wire [1:0] clk_set = game_var < 8'd4 ? 2'd0 : is_toratora ? 2'd1 : 2'd2;
+
+wire [63:0] reconfig_to_pll, reconfig_from_pll;
+wire        cfg_waitrequest, cfg_write, pll_hold;
+wire  [5:0] cfg_address;
+wire [31:0] cfg_data;
+pll_cfg pll_cfg
+(
+	.mgmt_clk(CLK_50M),
+	.mgmt_reset(1'b0),
+	.mgmt_waitrequest(cfg_waitrequest),
+	.mgmt_read(1'b0),
+	.mgmt_readdata(),
+	.mgmt_write(cfg_write),
+	.mgmt_address(cfg_address),
+	.mgmt_writedata(cfg_data),
+	.reconfig_to_pll(reconfig_to_pll),
+	.reconfig_from_pll(reconfig_from_pll)
+);
+
+pll_switch #(
+	.M_REG({32'h00000404, 32'h00000404, 32'h00000404, 32'h00000404}),
+	.C_REG({32'h00000606, 32'h00000707, 32'h00020706, 32'h00000606}),
+	.K_REG({32'h66CB1034, 32'h66666666, 32'h16AE7D56, 32'h66CB1034})
+) pll_switch
+(
+	.clk(CLK_50M),
+	.sel_in(clk_set),
+	.busy_in(ioctl_download | status[0]),
+	.locked_in(locked),
+	.hold(pll_hold),
+	.mgmt_write(cfg_write),
+	.mgmt_address(cfg_address),
+	.mgmt_writedata(cfg_data),
+	.mgmt_waitrequest(cfg_waitrequest)
+);
+
+wire reset = RESET | status[0] | buttons[1] | ioctl_download | ~locked | pll_hold;
 
 wire [12:0] kb;
 /* verilator lint_off PINCONNECTEMPTY */
@@ -265,7 +317,25 @@ end
 wire svc_tests  = joystick_0[15] | joystick_1[15] | kbx[0];
 wire svc_select = joystick_0[16] | joystick_1[16] | kbx[1];
 wire svc_tilt   = joystick_0[17] | joystick_1[17];
-wire [35:0] ctl_sys = ctl36 | {6'd0, dip_sw[2][3:0], 1'b0, svc_select, 1'b0, svc_tests, svc_tilt, 21'd0};
+
+// Beezer's trackball: ids 24-27 X, 28-31 Y, the interface board's 4-bit counters (both axes count backwards)
+wire       ms_ev, tb_tick;
+wire [9:0] ms_dx, ms_dy;
+wire [3:0] tb_x, tb_y;
+/* verilator lint_off PINCONNECTEMPTY */
+ctl_mouse mouse(.clk(CLK_SYS), .ps2_mouse(ps2_mouse), .ev(ms_ev), .dx(ms_dx), .dy(ms_dy), .btn());
+ctl_tick tb_ticks(.clk(CLK_SYS), .pause(pause_cpu), .vblank(vblank), .period(18'd0), .tick(tb_tick));
+ctl_trackball #(.OUT_W(4), .DPAD_STEP(8)) trackball
+(
+	.clk(CLK_SYS), .reset(reset), .pause(pause_cpu), .rev(2'b11), .unit_sh(2'd0), .base_sh(4'd2), .speed(status[61:60]),
+	.osd_sens(3'd0), .sens_fast(1'b0), .mouse_ev(ms_ev), .mouse_dx(ms_dx), .mouse_dy(ms_dy), .spinner(spinner_0),
+	.quad_ce(2'b00), .quad_dir(2'b00), .tick(tb_tick), .stick_en(1'b1), .stick(joystick_l_analog_0), .dpad(dir1),
+	.x(tb_x), .y(tb_y), .dir()
+);
+/* verilator lint_on PINCONNECTEMPTY */
+
+wire [7:0] ids_31_24 = is_beezer ? {tb_y, tb_x} : {2'b00, dip_sw[2][3:0], 1'b0, svc_select};
+wire [35:0] ctl_sys = ctl36 | {4'd0, ids_31_24, 1'b0, svc_tests, svc_tilt, 21'd0};
 wire [127:0] ctl =
 {
 	33'd0,
@@ -318,7 +388,7 @@ pause #(8,8,8,35) pause
 	.*,
 	.clk_sys(CLK_SYS),
 	.user_button(m_pause),
-	.pause_request(hs_pause),
+	.pause_request(hs_pause | nv_pause),
 	.options(~status[20:19])
 );
 
@@ -442,7 +512,7 @@ end else begin : g_no_rom_ddr
 	assign DDRAM_RD       = art_ddr ? art_rd : sr_rd;
 end endgenerate
 
-arcade_video #(256,24) arcade_video
+arcade_video #(320,24) arcade_video
 (
 	.*,
 
@@ -465,6 +535,7 @@ gameplan_dispatcher board
 	.variant(game_var),
 	.core_byte(core_byte),
 	.game_flags2(game_flags2),
+	.overlay(~status[59]),
 	.ce_pix(ce_pix),
 
 	.in_ports(in_ports),
@@ -491,10 +562,41 @@ gameplan_dispatcher board
 	.audio_l(audio_l),
 	.audio_r(audio_r),
 
-	.hs_address(hs_address),
-	.hs_data_in(hs_data_in),
+	.hs_address(brd_address),
+	.hs_data_in(brd_data_in),
 	.hs_data_out(hs_data_out),
-	.hs_write(hs_write_enable)
+	.hs_write(brd_write)
+);
+
+// Trivia Quest saves its battery RAM (nvram.v) in place of a hiscore; both use the board's hiscore port
+wire        nv_load = ioctl_download & (ioctl_index == 8'd4);
+wire [12:0] nv_address;
+wire  [7:0] nv_din, hs_din;
+wire        nv_req, hs_req, nv_pause;
+wire [15:0] brd_address = !is_trvquest ? hs_address : nv_load ? ioctl_addr[15:0] : {3'd0, nv_address};
+wire  [7:0] brd_data_in = is_trvquest ? ioctl_dout : hs_data_in;
+wire        brd_write   = is_trvquest ? nv_load & ioctl_wr & ~|ioctl_addr[24:13] : hs_write_enable;
+assign ioctl_din        = is_trvquest ? nv_din : hs_din;
+assign ioctl_upload_req = is_trvquest ? nv_req : hs_req;
+
+nvram #(.DUMPWIDTH(13)) nvram
+(
+	.clk(CLK_SYS),
+	.paused(pause_cpu),
+	.reset(reset),
+	.autosave(status[21]),
+	.ioctl_upload(ioctl_upload),
+	.ioctl_upload_req(nv_req),
+	.ioctl_download(ioctl_download),
+	.ioctl_wr(ioctl_wr),
+	.ioctl_addr(ioctl_addr),
+	.ioctl_index(ioctl_index),
+	.ioctl_din(nv_din),
+	.ioctl_dout(ioctl_dout),
+	.OSD_STATUS(OSD_STATUS & is_trvquest),
+	.nvram_address(nv_address),
+	.nvram_data_out(hs_data_out),
+	.pause_cpu(nv_pause)
 );
 
 hiscore #(
@@ -505,12 +607,13 @@ hiscore #(
 	.*,
 	.clk(CLK_SYS),
 	.paused(pause_cpu),
-	.autosave(status[21]),
+	.autosave(status[21] & ~is_trvquest),
+	.ioctl_upload_req(hs_req),
 	.ram_address(hs_address),
 	.data_from_ram(hs_data_out),
 	.data_to_ram(hs_data_in),
 	.data_from_hps(ioctl_dout),
-	.data_to_hps(ioctl_din),
+	.data_to_hps(hs_din),
 	.ram_write(hs_write_enable),
 	.ram_intent_read(hs_access_read),
 	.ram_intent_write(hs_access_write),

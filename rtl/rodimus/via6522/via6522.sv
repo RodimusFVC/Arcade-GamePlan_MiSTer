@@ -385,7 +385,7 @@ module via6522 (
             if (ca1 == n_pcr[0]) begin
                 if (n_acr[0]) n_lat_a = (n_ora | ~n_ddra) & pa_i;
                 n_ifr[1] = 1'b1;
-                if (!n_out_ca2 && n_pcr[3:2] == 2'b10) n_out_ca2 = 1'b1;
+                if (!n_out_ca2 && n_pcr[3:1] == 3'b100) n_out_ca2 = 1'b1;         // handshake only: a pulse ends by its timer
             end
         end
 
